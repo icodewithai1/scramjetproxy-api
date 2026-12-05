@@ -311,33 +311,46 @@ async function buildPlugins() {
 }
 
 /* ---------- boot ---------- */
+// A previously installed worker may still control this page after register()
+// and ready resolve. Wait until *this version* claims the page, not just any
+// worker, before requesting the virtual runtime or starting the controller.
+const WORKER_URL = new URL(BASE + "server.js?v=2.1.0-1", location.origin).href;
+const RUNTIME_URL = BASE + "sj-runtime.js?v=2.1.0-1";
+async function waitForCurrentWorker() {
+  await navigator.serviceWorker.register(WORKER_URL, { updateViaCache: "none" });
+  return new Promise((resolve, reject) => {
+    const workers = navigator.serviceWorker;
+    let timer;
+    function check() {
+      const worker = workers.controller;
+      if (worker && worker.scriptURL === WORKER_URL) {
+        cleanup();
+        resolve(worker);
+      }
+    }
+    function cleanup() {
+      clearTimeout(timer);
+      workers.removeEventListener("controllerchange", check);
+    }
+    workers.addEventListener("controllerchange", check);
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("The updated service worker did not take control. Close other gateway tabs and reload; if this persists, clear this site's service worker and cache."));
+    }, 30000);
+    check(); // Covers a controllerchange between register() and the listener.
+  });
+}
 async function boot() {
   try {
     setChip("sw", "warn", "service worker…");
     if (!("serviceWorker" in navigator)) throw new Error("This browser doesn't support service workers.");
 
-    await navigator.serviceWorker.register(BASE + "server.js"); // server.js doubles as the SW
-    await navigator.serviceWorker.ready;
-
-    // the SW calls clients.claim() on activate; wait for this page to be controlled
-    let sw = navigator.serviceWorker.controller;
-    for (let i = 0; i < 20 && !sw; i++) { await sleep(150); sw = navigator.serviceWorker.controller; }
-    if (!sw) {
-      let reloaded = false;
-      try { reloaded = !!sessionStorage.getItem("sj-reloaded"); } catch {}
-      if (!reloaded) { // one full-reload retry
-        try { sessionStorage.setItem("sj-reloaded", "1"); } catch {}
-        location.reload();
-        return;
-      }
-      throw new Error("Service worker did not take control of the page.");
-    }
-    try { sessionStorage.removeItem("sj-reloaded"); } catch {}
+    const sw = await waitForCurrentWorker();
     setChip("sw", "ok", "service worker");
 
-    // Scramjet classic runtime (served by the service worker),
-    // then the controller API, official utils plugins, then the transport
-    await loadScript(BASE + "sj-runtime.js");
+    // Load the versioned virtual runtime only after the new worker controls us.
+    // Then load the matching controller, plugins, and transport.
+    await loadScript(RUNTIME_URL);
     await loadScript(PIN.controller + "/controller.api.js");
     await loadScript(PIN.utils).catch(() => {}); // plugins optional
 
@@ -350,7 +363,7 @@ async function boot() {
       transport,
       config: {
         prefix: PREFIX,
-        scramjetPath: BASE + "sj-runtime.js",         // SW virtual file
+        scramjetPath: RUNTIME_URL,                    // versioned SW virtual file
         injectPath: PIN.controller + "/controller.inject.js",
         wasmPath: PIN.scramjet + "/scramjet.wasm",
       },
@@ -459,5 +472,5 @@ $("t-home").onclick   = () => { $("browse").style.display = "none"; $("home").st
 boot();
 </script>
 <script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-</body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a656ef6a0a92c665',t:'MTc5NjUxNDQzOA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a656ef6a0a92c665',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
