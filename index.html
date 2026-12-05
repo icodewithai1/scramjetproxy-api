@@ -150,14 +150,15 @@
 <footer>
   <span>Powered by <a href="https://github.com/MercuryWorkshop/scramjet" target="_blank" rel="noopener">Scramjet</a> (Mercury Workshop)</span>
   <span>Link API: open <code id="api-u">yoursite/?u=&lt;encoded url&gt;</code> to jump straight to a proxied site</span>
-  <span id="api-content" style="display:none">Content API: <code id="api-cu"></code> returns the raw page Scramjet pulled (add <code>&amp;raw=1</code> for plain bytes)</span>
+  <span id="api-content" style="display:none">Content API: <code id="api-cu"></code> fetches page content without opening this site (add <code>&amp;raw=1</code> for bytes; runs separately from Scramjet)</span>
 </footer>
 
 <script>
 /* ============================================================================
    Scramjet v2 wiring. Two-file design (this file + server.js as the SW):
-   everything else loads from CDN, and the rewriter runtime itself is served
-   by the service worker as a virtual file (sj-runtime.js).
+   everything else loads from CDN, and the Scramjet runtime is served by the service worker as a virtual file.
+   For the independent content API run: node server.js (Node 18+).
+   GitHub Pages is static and cannot provide /api/fetch.
 
    ⚙️ OPTIONAL — use YOUR OWN wisp server instead of the public relays:
        window.WISP_URL = "wss://your-server.com/wisp/";
@@ -166,11 +167,11 @@ window.WISP_URL = "";
 
 /* pinned v2 builds (controller build must match the runtime version) */
 const PIN = {
-  scramjet:   "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.0.67-alpha.2/dist",
-  controller: "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.0.14/dist",
-  utils:      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-utils@0.0.3/dist/scramjet-utils.js",
-  epoxy:      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-transport@3.0.1/dist/index.js",
-  libcurl:    "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport@2.0.5/dist/index.js",
+  scramjet:   "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist",
+  controller: "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist",
+  utils:      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-utils@0.1.0/dist/scramjet-utils.js",
+  epoxy:      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-transport@3.0.2/dist/index.js",
+  libcurl:    "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport@2.0.6/dist/index.js",
 };
 
 /* public wisp relays, raced/attempted in order when WISP_URL is empty */
@@ -334,12 +335,11 @@ async function boot() {
     try { sessionStorage.removeItem("sj-reloaded"); } catch {}
     setChip("sw", "ok", "service worker");
 
-    // scramjet runtime (served by the SW as a converted classic script),
+    // Scramjet classic runtime (served by the service worker),
     // then the controller API, official utils plugins, then the transport
     await loadScript(BASE + "sj-runtime.js");
     await loadScript(PIN.controller + "/controller.api.js");
     await loadScript(PIN.utils).catch(() => {}); // plugins optional
-    await loadScript(PIN.libcurl);
 
     setChip("wisp", "warn", "wisp…");
     chosenWisp = await pickWisp();
@@ -364,15 +364,6 @@ async function boot() {
     setChip("wisp", "ok", "wisp " + new URL(chosenWisp).host + " · " + transportKind);
 
     $("api-u").textContent = location.origin + BASE + "?u=<encoded url>";
-
-    // if the optional Node backend is running, advertise the content API too
-    try {
-      const h = await fetch(location.origin + "/api/health", { cache: "no-store", signal: AbortSignal.timeout(3000) });
-      if (h.ok && (await h.json()).ok) {
-        $("api-cu").textContent = location.origin + "/api/fetch?url=<encoded url>";
-        $("api-content").style.display = "";
-      }
-    } catch {}
 
     const u = new URLSearchParams(location.search).get("u"); // deep link
     if (u) navigate(u);
@@ -455,7 +446,18 @@ $("t-fwd").onclick    = () => { try { frame.forward(); } catch {} };
 $("t-reload").onclick = () => { try { frame.reload(); } catch { if (frame) frame.go($("t-url").value); } };
 $("t-home").onclick   = () => { $("browse").style.display = "none"; $("home").style.display = "block"; $("addr").value = ""; $("addr").focus(); };
 
+// Detect the server independently of Scramjet or the Wisp connection.
+(async () => {
+  try {
+    const h = await fetch(BASE + "api/health", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+    if (h.ok && (await h.json()).ok) {
+      $("api-cu").textContent = location.origin + BASE + "api/fetch?url=<encoded url>";
+      $("api-content").style.display = "";
+    }
+  } catch {}
+})();
 boot();
 </script>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
