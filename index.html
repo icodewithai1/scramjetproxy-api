@@ -36,6 +36,10 @@
   .chip.err .dot { background: var(--err); }
   main { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 10px 20px 0; }
 
+  /* Embedded live mode keeps the gateway controller running inside an iframe. */
+  body.embed header, body.embed .tabs, body.embed footer { display:none; }
+  body.embed main { padding:0 8px; }
+  body.embed #banner { margin:8px; }
   /* ---------- tabs and information panels ---------- */
   .tabs { display:flex; gap:6px; padding:10px 20px 0; border-bottom:1px solid var(--line); overflow-x:auto; }
   .tabs button { color:var(--dim); background:transparent; border:0; border-bottom:2px solid transparent; padding:9px 12px; cursor:pointer; font:inherit; white-space:nowrap; }
@@ -163,12 +167,26 @@
   <section id="api-docs" class="info-panel" aria-labelledby="api-title">
     <div class="info-inner">
       <h1 id="api-title">API documentation</h1>
-      <p>Two ways to access a site: open a Scramjet browser session, or fetch content independently with the optional Node server.</p>
-      <div class="notice"><strong>Hosting matters.</strong> GitHub Pages can host the browser and this documentation, but it cannot run the content API. Run <code>node server.js</code> on a Node 18+ host. Replace <code>YOUR_NODE_SERVER</code> in the examples with that server’s origin.</div>
+      <p>Fetch content directly from any HTML page using Wisp, open a Scramjet browser session, or use the optional server-side content API.</p>
+      <div class="notice"><strong>No gateway tab required:</strong> the browser JavaScript API below works from GitHub Pages and other HTML pages without Node. A conventional HTTP endpoint for curl or other server-side tools requires a separately hosted Node server; GitHub Pages cannot run one.</div>
+      <h2>Live browser API — interactive sites</h2>
+      <p>Embed a running Scramjet session inside any HTML page. The parent page does not need its own service worker; the embedded gateway registers its own on its origin. The session stays live while the embedded browser remains open.</p>
+      <pre id="docs-live-demo"></pre>
+      <p><code>ScramjetAPI.createBrowser(container, options)</code> returns an object with <code>ready</code>, <code>go(url)</code>, <code>element</code>, and <code>destroy()</code>. Optional settings include <code>url</code>, <code>wisp</code>, <code>gateway</code>, and <code>onError</code>. <code>go()</code> navigates within the existing session.</p>
+      <p>Sites may block public relays, embedded contexts, video, or logins. Browser privacy settings that block third-party service workers may prevent embedding. This is not peer-to-peer video streaming; it is a live proxied browser using Scramjet and Wisp.</p>
+      <p><strong>Sign-in privacy:</strong> a rewriting proxy can access the page content, including passwords and session tokens. Use a gateway and relay you trust; for sensitive accounts, prefer signing in directly on the official site. Popups should remain in the current proxy session, but Microsoft sign-in and MFA are not guaranteed.</p>
+      <p><strong>Gateway unreachable?</strong> A Wisp relay can help when a target website is unreachable from the browser, but it cannot supply the gateway's own iframe if that host is blocked. Publish these same two files to another HTTPS static host and use <code>ScramjetAPI.createBrowser(container, {gateway: 'https://your-mirror.example/'})</code>. The alternative host must serve the HTML and worker from the same origin. A CDN copy of <code>server.js</code> alone is not a live gateway.</p>
+      <h2>Browser JavaScript API — fetch raw content</h2>
+      <p>Add the script below to your own HTML page. It loads a Wisp transport from a CDN and connects from <em>your page</em>; no separate gateway tab or service worker is needed. This is a JavaScript API, not an HTTP endpoint.</p>
+      <pre id="docs-browser-demo"></pre>
+      <p><code>ScramjetAPI.fetch(url, options)</code> returns a Promise for a Response-like object with <code>status</code>, <code>ok</code>, <code>url</code>, <code>wisp</code>, <code>headers</code>, <code>text()</code>, <code>json()</code> and <code>arrayBuffer()</code>. Only GET and HEAD are supported. Up to five redirects are followed.</p>
+      <p>Options: <code>method</code>, <code>headers</code>, <code>signal</code>, <code>timeout</code> in milliseconds per relay, and <code>wisp</code> to use a specific relay. The default tries FreeWisp first and falls back to other public relays on errors. A specific relay disables fallback.</p>
+      <p><strong>Limits:</strong> the calling HTML page must remain open while requests run. This fetches content; it does not rewrite or run the remote site with Scramjet, provide a persistent server endpoint, or automatically share browser cookies. The relay and CDN must be reachable and allowed by the calling page’s content security policy. Avoid inserting untrusted HTML into your page.</p>
       <h2>Open a website in Scramjet</h2>
       <p><code>GET /?u=&lt;URL-encoded target&gt;</code> opens the gateway and navigates automatically. The browser still starts a service worker and a Wisp session; this is not a raw HTTP API.</p>
       <pre id="docs-link"></pre>
-      <h2>Fetch content without opening the gateway</h2>
+      <h2>Optional Node HTTP API</h2>
+      <p>To use an HTTP endpoint from curl or server-side code, run <code>node server.js</code> on a Node 18+ host. Replace <code>YOUR_NODE_SERVER</code> below with that server’s origin.</p>
       <p><code>GET /api/fetch?url=&lt;URL-encoded target&gt;</code> returns JSON with <code>ok</code>, <code>status</code>, final <code>url</code>, <code>contentType</code>, <code>via</code>, <code>bytes</code>, <code>encoding</code> and <code>body</code>. Text is UTF-8; other content is base64.</p>
       <pre id="docs-fetch"></pre>
       <p>The content API performs a <strong>direct server-side HTTP request</strong>, not Scramjet rewriting and not a Wisp request. It retrieves bytes; it does not execute JavaScript or render a website.</p>
@@ -257,6 +275,11 @@ const WISP_FALLBACKS = [
   "wss://anura.pro/",
 ];
 const RELAY_STORAGE_KEY = "sj-wisp-choice";
+const EMBEDDED = new URLSearchParams(location.search).get("embed") === "1" && window.parent !== window;
+if (EMBEDDED) document.body.classList.add("embed");
+function notifyEmbed(type, message) {
+  if (EMBEDDED) window.parent.postMessage({type, message}, "*");
+}
 
 const $ = (id) => document.getElementById(id);
 const BASE = new URL(".", location.href).pathname; // works on "/" and "/repo-name/"
@@ -383,14 +406,10 @@ async function buildPlugins() {
   try { cacheOk = "caches" in window && !!(await caches.open("sj-probe")); } catch {}
   if (cacheOk) { try { plugins.push(new U.HttpCachePlugin()); } catch (e) { console.warn("http-cache plugin skipped:", e); } }
   try { plugins.push(new U.UrlWatcherPlugin((url) => { $("t-url").value = url; })); } catch {}
-  try { plugins.push(new U.CatchEscapedLinksPlugin((url) => deepLink(url.href || String(url)))); } catch {}
-  try {
-    plugins.push(new U.EventHandlerPlugin());
-    plugins.push(new U.LinkHandlerPlugin((href) => {
-      const w = window.open(deepLink(href), "_blank");
-      if (!w && frame) frame.go(href); // popup blocked (common on iOS) -> load in the viewer
-    }));
-  } catch {}
+  // Keep popups in the current Scramjet session. Redirecting every popup
+  // through a fresh gateway destroys the original opener and can break OAuth
+  // callbacks, cookies, and POST-based sign-in flows. Let Scramjet's normal
+  // URL rewriting route popups through this controller instead.
   return plugins;
 }
 
@@ -464,8 +483,10 @@ async function boot() {
     $("api-u").textContent = location.origin + BASE + "?u=<encoded url>";
 
     const u = new URLSearchParams(location.search).get("u"); // deep link
-    if (u) navigate(u);
+    if (u) await navigate(u);
+    notifyEmbed("scramjet-live-ready");
   } catch (err) {
+    notifyEmbed("scramjet-live-error", (err && err.message) || String(err));
     setChip("sw", "err", "error");
     showError("Failed to start Scramjet:\n" + ((err && err.stack) || err));
   }
@@ -491,6 +512,17 @@ async function navigate(raw, wispSkip = []) {
   $("t-url").value = url;
   frame.go(url);
 }
+
+// Only the embedding parent can request navigation of this gateway instance.
+window.addEventListener("message", (event) => {
+  if (!EMBEDDED || event.source !== window.parent || event.data?.type !== "scramjet-live-navigate") return;
+  try {
+    const url = new URL(String(event.data.url));
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Only HTTP(S) URLs without credentials are allowed');
+    if (!booted) throw new Error('Live browser is not ready yet');
+    navigate(url.href).catch(error => notifyEmbed("scramjet-live-error", error.message));
+  } catch (error) { notifyEmbed("scramjet-live-error", error.message); }
+});
 
 /* ---------- cloak / anti-nosy tools ---------- */
 const CLOAKS = {
@@ -544,6 +576,32 @@ function showPanel(panel) {
   for (const name of ["browser", "api", "relays"]) $("tab-" + name).setAttribute("aria-selected", String(panel === name));
 }
 for (const panel of ["browser", "api", "relays"]) $("tab-" + panel).addEventListener("click", () => showPanel(panel));
+const apiScriptUrl = location.origin + BASE + "server.js";
+$("docs-live-demo").textContent = [
+  '<!doctype html>',
+  '<div id="browser" style="width:100%;height:80vh"></div>',
+  '<scr' + 'ipt src="' + apiScriptUrl + '"></scr' + 'ipt>',
+  '<scr' + 'ipt>',
+  'const browser = ScramjetAPI.createBrowser(document.getElementById("browser"));',
+  'browser.go("https://example.com/").catch(console.error);',
+  '</scr' + 'ipt>'
+].join('\n');
+$("docs-browser-demo").textContent = [
+  '<!doctype html>',
+  '<pre id="output">Loading…</pre>',
+  '<scr' + 'ipt src="' + apiScriptUrl + '"></scr' + 'ipt>',
+  '<scr' + 'ipt>',
+  '(async () => {',
+  '  try {',
+  "    const res = await ScramjetAPI.fetch('https://example.com/');",
+  "    if (!res.ok) throw new Error('HTTP ' + res.status);",
+  "    document.getElementById('output').textContent = await res.text();",
+  '  } catch (error) {',
+  "    document.getElementById('output').textContent = error.message;",
+  '  }',
+  '})();',
+  '</scr' + 'ipt>'
+].join('\n');
 $("docs-link").textContent = location.origin + BASE + "?u=" + encodeURIComponent("https://example.com/");
 const apiExample = "https://YOUR_NODE_SERVER/api/fetch?url=" + encodeURIComponent("https://example.com/");
 $("docs-fetch").textContent = "curl '" + apiExample + "'";

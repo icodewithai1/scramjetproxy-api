@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /*
  * Scramjet Gateway: the same file is the browser service worker and the
- * Node server. Run `node server.js` with Node 18 or newer. Only index.html
+ * Node server, or a browser-only JavaScript Wisp API when included as a script.
+ * Run `node server.js` with Node 18 or newer. Only index.html
  * and server.js are needed. GitHub Pages can host the browser UI, but not
  * the independent Node content API.
  *
@@ -16,7 +17,183 @@
  */
 "use strict";
 
-if (typeof importScripts === "function" && typeof self !== "undefined" && !("window" in self)) {
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  // Browser-only API: can be loaded by any HTML page; no gateway tab, Node
+  // process, service worker, or account is required. Network work occurs in
+  // the calling page using a third-party Wisp relay.
+  (function () {
+    // Capture the script's own origin while it executes, not the calling page's.
+    const libraryScript = document.currentScript?.src || '';
+    const TRANSPORT_URL = 'https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport@2.0.6/dist/index.js';
+    const RELAYS = ['wss://wisp.freewisp.org/', 'wss://wisp.webmc.fun/', 'wss://wisp.terbiumon.top/wisp/', 'wss://anura.pro/'];
+    let loader;
+    const transports = new Map();
+    function loadTransport() {
+      if (globalThis.LibcurlTransport && globalThis.LibcurlTransport.LibcurlClient) return Promise.resolve();
+      if (!loader) loader = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = TRANSPORT_URL;
+        script.onload = () => globalThis.LibcurlTransport?.LibcurlClient ? resolve() : reject(new Error('Invalid libcurl transport bundle'));
+        script.onerror = () => reject(new Error('Could not load Wisp transport from CDN'));
+        document.head.appendChild(script);
+      }).catch(error => { loader = null; throw error; });
+      return loader;
+    }
+    async function transportFor(relay) {
+      if (!transports.has(relay)) {
+        const ready = (async () => {
+          await loadTransport();
+          const transport = new globalThis.LibcurlTransport.LibcurlClient({ wisp: relay });
+          // The embedded WASM can become ready shortly after script load.
+          for (let i = 0; ; i++) {
+            try { await transport.init(); break; }
+            catch (err) { if (i >= 50) throw err; await new Promise(r => setTimeout(r, 100)); }
+          }
+          return transport;
+        })().catch(error => { transports.delete(relay); throw error; });
+        transports.set(relay, ready);
+      }
+      return transports.get(relay);
+    }
+    function targetUrl(input) {
+      const url = new URL(String(input));
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new TypeError('Only absolute HTTP(S) URLs without credentials are supported');
+      return url;
+    }
+    function relayUrl(input) {
+      const url = new URL(String(input));
+      if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) throw new TypeError('Relay must be a ws:// or wss:// URL without credentials or a fragment');
+      if (location.protocol === 'https:' && url.protocol !== 'wss:') throw new TypeError('HTTPS pages require a wss:// relay');
+      return url.href;
+    }
+    async function hop(target, method, headers, relays, signal, timeout) {
+      let lastError;
+      for (const relay of relays) {
+        if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
+        const ctrl = new AbortController();
+        const aborted = () => ctrl.abort();
+        signal?.addEventListener('abort', aborted, {once: true});
+        let timer;
+        try {
+          const request = (async () => {
+            const transport = await transportFor(relay);
+            if (ctrl.signal.aborted) throw new DOMException('Request aborted', 'AbortError');
+            return transport.request(target, method, null, headers, ctrl.signal);
+          })();
+          const deadline = new Promise((_, reject) => {
+            timer = setTimeout(() => { ctrl.abort(); reject(new Error('Wisp request timed out')); }, timeout);
+            ctrl.signal.addEventListener('abort', () => reject(new DOMException('Request aborted or timed out', 'AbortError')), {once:true});
+          });
+          const result = await Promise.race([request, deadline]);
+          if (!(result.status >= 200 && result.status <= 599)) throw new Error('Invalid response from Wisp transport');
+          return {result, relay};
+        } catch (error) {
+          if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
+          lastError = error;
+          transports.delete(relay); // A later attempt may create a fresh transport.
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', aborted);
+        }
+      }
+      throw new Error('All selected Wisp relays failed: ' + (lastError?.message || 'unknown error'));
+    }
+    async function fetchViaWisp(input, options = {}) {
+      const method = String(options.method || 'GET').toUpperCase();
+      if (!['GET', 'HEAD'].includes(method)) throw new TypeError('The browser API currently supports GET and HEAD only');
+      if (options.body != null) throw new TypeError('GET and HEAD requests cannot contain a body');
+      const timeout = options.timeout == null ? 25000 : Number(options.timeout);
+      if (!Number.isFinite(timeout) || timeout < 100 || timeout > 120000) throw new TypeError('timeout must be between 100 and 120000 milliseconds');
+      const relays = options.wisp ? [relayUrl(options.wisp)] : RELAYS;
+      let headers = Array.from(new Headers(options.headers || {}));
+      let target = targetUrl(input);
+      for (let redirects = 0; ; redirects++) {
+        const {result, relay} = await hop(target, method, headers, relays, options.signal, timeout);
+        const responseHeaders = new Headers(result.headers);
+        const locationHeader = responseHeaders.get('location');
+        if ([301, 302, 303, 307, 308].includes(result.status) && locationHeader) {
+          if (redirects >= 5) throw new Error('Too many redirects');
+          // Discard the current stream before following the next hop.
+          if (result.body && typeof result.body.cancel === 'function') await result.body.cancel().catch(() => {});
+          const next = targetUrl(new URL(locationHeader, target).href);
+          // Never send caller-supplied credentials to a different origin.
+          if (next.origin !== target.origin) headers = headers.filter(([name]) => !['authorization', 'cookie', 'proxy-authorization'].includes(name.toLowerCase()));
+          target = next;
+          continue;
+        }
+        const noBody = method === 'HEAD' || [204, 205, 304].includes(result.status);
+        const response = new Response(noBody ? null : result.body, {status: result.status, statusText: result.statusText || '', headers: responseHeaders});
+        Object.defineProperties(response, {
+          url: {value: target.href, enumerable: true},
+          wisp: {value: relay, enumerable: true}
+        });
+        return response;
+      }
+    }
+    // Live mode embeds the gateway, which runs the controller and its own
+    // service worker on its origin. The caller needs only this one script.
+    function createBrowser(container, options = {}) {
+      if (!container || typeof container.appendChild !== 'function') throw new TypeError('Pass a container element');
+      if (!libraryScript && !options.gateway) throw new Error('Cannot locate the gateway; load server.js with a script tag or set options.gateway');
+      const gateway = new URL(options.gateway || '.', libraryScript || location.href);
+      if (!['http:', 'https:'].includes(gateway.protocol)) throw new TypeError('Gateway must use HTTP or HTTPS');
+      gateway.search = ''; gateway.hash = '';
+      if (!gateway.pathname.endsWith('/')) gateway.pathname += '/';
+      gateway.searchParams.set('embed', '1');
+      if (options.wisp) gateway.searchParams.set('wisp', relayUrl(options.wisp));
+      const frame = document.createElement('iframe');
+      frame.title = options.title || 'Live Scramjet browser';
+      frame.style.cssText = 'display:block;width:100%;height:100%;border:0';
+      frame.setAttribute('allow', 'fullscreen; autoplay; encrypted-media; picture-in-picture; clipboard-read; clipboard-write; web-share');
+      frame.setAttribute('allowfullscreen', '');
+      let resolveReady, rejectReady, settled = false, destroyed = false;
+      const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+      // Mark the promise handled even if the caller waits before attaching a catch.
+      ready.catch(() => {});
+      const readyTimeout = options.readyTimeout == null ? 60000 : Number(options.readyTimeout);
+      if (!Number.isFinite(readyTimeout) || readyTimeout < 3000 || readyTimeout > 120000) throw new TypeError('readyTimeout must be between 3000 and 120000 milliseconds');
+      const timer = setTimeout(() => fail(new Error('Live browser did not start. Check gateway hosting, browser privacy settings, and Wisp availability.')), readyTimeout);
+      function fail(error) {
+        if (settled) return;
+        settled = true; clearTimeout(timer); rejectReady(error);
+      }
+      function onMessage(event) {
+        if (destroyed || event.origin !== gateway.origin || event.source !== frame.contentWindow || !event.data) return;
+        if (event.data.type === 'scramjet-live-ready' && !settled) {
+          settled = true; clearTimeout(timer); resolveReady();
+        } else if (event.data.type === 'scramjet-live-error') {
+          const error = new Error(String(event.data.message || 'Live browser failed'));
+          if (!settled) fail(error);
+          if (typeof options.onError === 'function') options.onError(error);
+        }
+      }
+      window.addEventListener('message', onMessage);
+      frame.src = gateway.href;
+      container.appendChild(frame);
+      const api = {
+        element: frame,
+        ready,
+        async go(input) {
+          const url = targetUrl(input).href;
+          await ready;
+          if (destroyed) throw new Error('Live browser has been destroyed');
+          frame.contentWindow.postMessage({type: 'scramjet-live-navigate', url}, gateway.origin);
+        },
+        destroy() {
+          if (destroyed) return;
+          destroyed = true; window.removeEventListener('message', onMessage);
+          fail(new Error('Live browser was destroyed'));
+          frame.remove();
+        }
+      };
+      if (options.url) api.go(options.url).catch(error => {
+        if (typeof options.onError === 'function') options.onError(error);
+      });
+      return api;
+    }
+    globalThis.ScramjetAPI = Object.freeze({fetch: fetchViaWisp, createBrowser, relays: Object.freeze([...RELAYS])});
+  })();
+} else if (typeof importScripts === "function" && typeof self !== "undefined" && !("window" in self)) {
   const CORE = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
   importScripts("https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.sw.js");
   const base = new URL(self.registration.scope).pathname;
